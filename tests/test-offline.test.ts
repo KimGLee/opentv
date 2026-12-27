@@ -188,6 +188,35 @@ test('isolated retries report recovered files and never re-run healthy siblings'
   assert.match(readFileSync(box.summary, 'utf8'), /FLAKY tests\/agents\/crash.test.ts/);
 });
 
+test('a browser worker reports the last crash and every result on the isolated retry', t => {
+  const box = sandbox(t);
+  Object.assign(box.env, { OPENTV_TEST_FILE_TIMEOUT_MS: '10000' });
+  writeFileSync(join(box.cwd, 'tests/agents/browser-bulk.test.ts'), `
+    // launchBrowser
+    import { test } from 'node:test';
+    import { appendFileSync, existsSync } from 'node:fs';
+    const first = !existsSync('browser-bulk');
+    appendFileSync('browser-bulk', 'x');
+    setInterval(() => {}, 1000);
+    for (let i = 1; i <= 4000; i++) {
+      test('case-' + i, () => {
+        if (first && i === 4000) throw new Error('Page crashed!');
+      });
+    }
+  `);
+  const result = box.run();
+  assert.equal(box.attempts('browser-bulk'), 2, 'the last failure should trigger one retry');
+  assert.equal(result.status, 0, result.stderr);
+  const expected = Array.from({ length: 4000 }, (_, index) => String(index + 1));
+  for (const group of ['browser', 'retry-0']) {
+    const tap = readFileSync(join(box.env.OPENTV_TEST_ARTIFACTS, group + '.tap'), 'utf8');
+    const ids = Array.from(tap.matchAll(/^(?:not )?ok \d+ - case-(\d+)$/gm), match => match[1]);
+    assert.deepEqual(ids, expected, group);
+    if (group === 'browser') assert.match(tap, /^not ok \d+ - case-4000$/m);
+    else assert.match(tap, /^ok \d+ - case-4000$/m);
+  }
+});
+
 test('persistent startup failures stop after one retry, assertions and selector timeouts get none', t => {
   const box = sandbox(t);
   box.fixture('timeout', '/* launchBrowser */ throw Object.assign(new Error("Timed out after 30000 ms while waiting for the WS endpoint URL to appear in stdout!"), { name: "TimeoutError" });');
