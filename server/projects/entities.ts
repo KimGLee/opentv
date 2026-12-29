@@ -281,6 +281,13 @@ ${sourceText}
       .resolveNodeModelBinding?.({ nodeType: 'image', mode: 'text-to-image', aspectRatio: '16:9' })
       .catch(() => undefined);
     const newNodes: CanvasNode[] = [];
+    // The canvas can reach disk before project.json. Bind the recovery key to
+    // the original node so an edited sheet survives retries but a copy doesn't match.
+    const canvasId = canvas.id;
+    const sheetKey = (nodeId: string, name: string) => createHash('sha256')
+      .update(JSON.stringify([project.id, canvasId, nodeId, name.toLowerCase()])).digest('hex');
+    const linked = new Set(merged.map(entity => entity.refNodeId));
+    let recovered = false;
     const sheetY = -220;
     const spacing = 320;
     let nextX = 100;
@@ -289,6 +296,13 @@ ${sourceText}
     }
     for (const char of characters) {
       if (char.refNodeId && canvas.nodes.some((n) => n.id === char.refNodeId)) {
+        continue;
+      }
+      const saved = canvas.nodes.find(node => node.type === 'image' && node.data.extractedCharacterKey &&
+        !linked.has(node.id) && node.data.extractedCharacterKey === sheetKey(node.id, char.name));
+      if (saved) {
+        char.refNodeId = saved.id;
+        recovered = true;
         continue;
       }
       const nodeId = `char-${randomUUID().slice(0, 6)}`;
@@ -305,6 +319,7 @@ ${sourceText}
           ...(charImgBinding?.providerId ? { providerId: charImgBinding.providerId } : {}),
           aspectRatio: '16:9',
           ...(charImgBinding?.reconciledParams ?? {}),
+          extractedCharacterKey: sheetKey(nodeId, char.name),
           prompt: `Character turnaround reference sheet (front view, side profile, back view) on clean neutral studio background, ${char.visualPrompt}, ultra detailed, consistent design`,
         },
       };
@@ -314,13 +329,13 @@ ${sourceText}
       createdNodes.push(node);
     }
 
-    if (newNodes.length > 0) {
+    const staleCount = recovered && project.canvases.find(c => c.id === canvasId)?.nodeCount !== canvas.nodes.length;
+    if (newNodes.length > 0 || staleCount) {
       for (let attempt = 0; ; attempt++) {
         opts.signal?.throwIfAborted();
         try {
-          canvas = await store.updateCanvas(project.id, canvas.id, {
-            nodes: [...canvas.nodes, ...newNodes],
-          }, { expectedRevision: saveRevision });
+          const patch = newNodes.length ? { nodes: [...canvas.nodes, ...newNodes] } : {};
+          canvas = await store.updateCanvas(project.id, canvas.id, patch, { expectedRevision: saveRevision });
           break;
         } catch (err) {
           if (attempt < 2 && saveRevision && err instanceof CanvasRevisionConflictError) {
